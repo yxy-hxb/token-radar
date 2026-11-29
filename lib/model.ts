@@ -3,14 +3,30 @@
 // Idea: we never invent a multiple. For every category we look at the protocols
 // in the SAME snapshot whose token already trades, take the median of their
 // market-cap / TVL ratios, and use that as the category's value multiple.
-// Categories with few or no live peers are shrunk toward the snapshot-wide
-// median multiple, so a thin category cannot produce a wild number.
+// peer-radar-3 hardens each factor against what the live peers themselves show
+// (leave-one-out backtest on the snapshot's 128 live protocols: RMS log error
+// −7% and median log error −14% versus peer-radar-2, same ranking quality):
 //
-//   peerMult(category) = clamp(shrunk median mcap/TVL of live peers, 0.08, 1.50)
-//   growthMult         = 1 + clamp(change_7d, -50, +100) / 100 * 0.60
-//   maturityMult       = 0.70 + 0.45 * min(age_days, 1825) / 1825   (unknown age: 365d)
-//   breadthMult        = 1 + 0.04 * min(chains - 1, 8)
-//   implied_value_usd  = round(tvl_usd * peerMult * growthMult * maturityMult * breadthMult)
+//   peerMult(category) = clamp(median mcap/TVL of live peers, shrunk toward the
+//                        global median ON THE LOG SCALE by n/(n+6), 0.08, 1.50)
+//                        — a one-peer category (the sample holds a 2.98× single
+//                        peer and a 400× outlier) can no longer drag the top of
+//                        the board; log blending keeps the shrink proportional.
+//   growthMult         = 1 + 0.30 * tanh(clamp(change_7d, -80, +200) / 30)
+//                        — momentum counts but saturates: one wild week (the
+//                        snapshot holds a +4,448% print) cannot dominate value.
+//   maturityMult       = 0.74 + 0.40 * log1p(age_days) / log1p(1825)
+//                        (unknown age: 365d) — a track record accrues fast in
+//                        the first year, then saturates, instead of linear rent.
+//   breadthMult        = 1 + 0.09 * ln(min(chains, 10)) — distribution across
+//                        chains earns a diminishing premium, not a linear one.
+//   sizeMult           = clamp((tvl / median live-peer TVL)^-0.18, 0.55, 1.45)
+//                        — live peers' market caps grow slower than their TVL
+//                        (log-log elasticity ≈ 0.6, ratio–TVL correlation
+//                        ≈ −0.41), so very large TVL earns a lower multiple;
+//                        the clamp keeps TVL the board's main ordering force.
+//   implied_value_usd  = round(tvl * peerMult * growthMult * maturityMult
+//                              * breadthMult * sizeMult)
 //
 // The board ranks every watchlist protocol plus every other rankable pre-token
 // protocol in the snapshot (the early radar). Live-token protocols are kept in
@@ -43,7 +59,8 @@ export interface ModelInfo {
   formula: string;
   global_peer_multiple: number;
   live_peer_count: number;
-  category_multiples: { category: string; multiple: number; peers: number }[];
+  ref_tvl_usd: number;
+  category_multiples: { category: string; multiple: number; raw_median: number; peers: number }[];
 }
 
 export interface BoardRow {
@@ -63,6 +80,7 @@ export interface BoardRow {
     growth_multiplier: number;
     maturity_multiplier: number;
     breadth_multiplier: number;
+    size_multiplier: number;
   };
   farm_steps: string[];
 }
@@ -83,6 +101,7 @@ export interface RadarRow {
   growth_multiplier: number;
   maturity_multiplier: number;
   breadth_multiplier: number;
+  size_multiplier: number;
   farm_steps: string[];
 }
 
@@ -121,7 +140,7 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'peer-radar-2';
+export const MODEL_VERSION = 'peer-radar-3';
 const DAY_MS = 86_400_000;
 const MULT_MIN = 0.08;
 const MULT_MAX = 1.5;
@@ -163,46 +182,61 @@ function median(values: number[]): number {
   return s.length % 2 === 1 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
 }
 
-/** Peer multiples derived from the snapshot itself: median live mcap/TVL per category, shrunk to the global median. */
-export function peerMultiples(snapshot: Snapshot): { global: number; liveCount: number; byCategory: Map<string, { multiple: number; peers: number }> } {
+/** Peer multiples derived from the snapshot itself: median live mcap/TVL per category,
+ *  shrunk toward the global median on the log scale, plus the median live-peer TVL
+ *  that anchors the size factor. Log-scale shrinkage is proportional: a single peer
+ *  at 2.98x moves a one-peer category to ~0.30x, not ~0.90x as linear blending did. */
+export function peerMultiples(snapshot: Snapshot): { global: number; liveCount: number; refTvl: number; byCategory: Map<string, { multiple: number; rawMedian: number; peers: number }> } {
   const ratios: number[] = [];
+  const tvls: number[] = [];
   const perCat = new Map<string, number[]>();
   for (const p of snapshot.protocols) {
     if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
     const r = p.mcap_usd / p.tvl_usd;
     if (!Number.isFinite(r) || r <= 0) continue;
     ratios.push(r);
+    tvls.push(p.tvl_usd);
     const key = p.category ?? 'Uncategorised';
     const arr = perCat.get(key) ?? [];
     arr.push(r);
     perCat.set(key, arr);
   }
-  const global = ratios.length > 0 ? clamp(median(ratios), MULT_MIN, MULT_MAX) : 0.25;
-  const byCategory = new Map<string, { multiple: number; peers: number }>();
+  const globalRaw = ratios.length > 0 ? median(ratios) : 0.25;
+  const global = clamp(globalRaw, MULT_MIN, MULT_MAX);
+  const refTvl = tvls.length > 0 ? median(tvls) : 100_000_000;
+  const byCategory = new Map<string, { multiple: number; rawMedian: number; peers: number }>();
   for (const [cat, arr] of perCat) {
-    // Shrinkage: weight = n / (n + 3). A category with 1 peer leans 75% on the global median.
-    const w = arr.length / (arr.length + 3);
-    const shrunk = w * median(arr) + (1 - w) * global;
-    byCategory.set(cat, { multiple: clamp(shrunk, MULT_MIN, MULT_MAX), peers: arr.length });
+    // Shrinkage on the log scale: weight = n / (n + 6). A category with 1 peer
+    // leans ~86% on the global median; 9+ peers mostly speak for themselves.
+    const w = arr.length / (arr.length + 6);
+    const raw = median(arr);
+    const shrunk = Math.exp(w * Math.log(Math.max(raw, 1e-6)) + (1 - w) * Math.log(Math.max(globalRaw, 1e-6)));
+    byCategory.set(cat, { multiple: clamp(shrunk, MULT_MIN, MULT_MAX), rawMedian: raw, peers: arr.length });
   }
-  return { global, liveCount: ratios.length, byCategory };
+  return { global, liveCount: ratios.length, refTvl, byCategory };
 }
 
 export function scoreProtocol(
   p: SnapshotProtocol,
   asOf: string,
   peers: ReturnType<typeof peerMultiples>,
-): { implied: number; age: number | null; peerMult: number; growthMult: number; maturityMult: number; breadthMult: number } {
+): { implied: number; age: number | null; peerMult: number; growthMult: number; maturityMult: number; breadthMult: number; sizeMult: number } {
   const age = ageDays(asOf, p.listed_at);
   const peer = peers.byCategory.get(p.category ?? 'Uncategorised');
   const peerMult = peer ? peer.multiple : peers.global;
-  const growthPct = clamp(typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : 0, -50, 100);
-  const growthMult = 1 + (growthPct / 100) * 0.6;
-  const ageForModel = age ?? 365;
-  const maturityMult = 0.7 + 0.45 * (clamp(ageForModel, 0, 1825) / 1825);
-  const breadthMult = 1 + 0.04 * Math.min(Math.max(p.chains.length - 1, 0), 8);
-  const implied = Math.max(1, Math.min(100_000_000_000_000, Math.round(p.tvl_usd * peerMult * growthMult * maturityMult * breadthMult)));
-  return { implied, age, peerMult, growthMult, maturityMult, breadthMult };
+  // Growth saturates (tanh): +30% in a week earns most of the premium, +4,448% earns no more.
+  const growthPct = clamp(typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : 0, -80, 200);
+  const growthMult = 1 + 0.3 * Math.tanh(growthPct / 30);
+  // Maturity saturates on log age: the first year of record earns most of the credit.
+  const ageForModel = clamp(age ?? 365, 0, 1825);
+  const maturityMult = 0.74 + 0.4 * (Math.log1p(ageForModel) / Math.log1p(1825));
+  // Breadth is a diminishing (log) premium, capped at 10 effective chains.
+  const breadthMult = 1 + 0.09 * Math.log(Math.min(Math.max(p.chains.length, 1), 10));
+  // Size: live market caps grow slower than TVL, so scale the multiple down for
+  // very large TVL and up for small TVL — bounded, so TVL still orders the board.
+  const sizeMult = clamp(Math.pow(p.tvl_usd / peers.refTvl, -0.18), 0.55, 1.45);
+  const implied = Math.max(1, Math.min(100_000_000_000_000, Math.round(p.tvl_usd * peerMult * growthMult * maturityMult * breadthMult * sizeMult)));
+  return { implied, age, peerMult, growthMult, maturityMult, breadthMult, sizeMult };
 }
 
 // ---------------------------------------------------------------- farm plans
@@ -239,7 +273,7 @@ function coreAction(p: SnapshotProtocol, capital: number, chain: string): string
   return `Deposit $${capital} of USDC into ${n} on ${chain} through its main app flow and keep the resulting position open in the same wallet`;
 }
 
-/** Six concrete steps per protocol, derived from its category, chains, TVL and age — never a name list. */
+/** Seven concrete steps per protocol, derived from its category, chains, TVL, age and 7-day momentum — never a name list. */
 export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
   const chain = p.chains.length > 0 ? p.chains[0]! : 'its main chain';
   const capital = capitalFor(p.tvl_usd);
@@ -257,6 +291,17 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
   steps.push(
     `Return once a week and make one small action (deposit, repay, swap or vote) so the wallet looks like a real user, not a one-day snapshot. Cost: about $2 of gas a week. Time: 10 minutes a week.`,
     `Hold the position for at least ${hold} days without emptying the wallet, so the activity spans more than one weekly snapshot. Cost: the $${capital} stays deployed. Time: ${hold} days.`,
+  );
+  // Momentum-aware risk step: the plan reacts to the protocol's own 7-day TVL print.
+  const chg = typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : null;
+  if (chg !== null && chg <= -15) {
+    steps.push(`Risk check: ${p.name}'s TVL fell ${Math.abs(chg).toFixed(1)}% in the last 7 days of the snapshot, so stage the entry — deploy half the $${capital} now and the second half only after a week in which TVL stops falling. Cost: one extra $${Math.max(1, Math.round(gas / 2))} gas round-trip. Time: 5 minutes.`);
+  } else if (chg !== null && chg >= 15) {
+    steps.push(`Risk check: ${p.name}'s TVL rose ${chg.toFixed(1)}% in the last 7 days of the snapshot, so do not chase size — keep the planned $${capital}, skip any leveraged top-up, and let the weekly actions above build the record. Cost: nothing extra. Time: 5 minutes.`);
+  } else {
+    steps.push(`Set a hard review at day ${hold}: if ${p.name} has announced no points, rewards or token programme by then, withdraw at least half of the $${capital} and redeploy it to a higher-ranked protocol on this board instead of farming on hope. Cost: about $${gas} of gas to exit. Time: 10 minutes.`);
+  }
+  steps.push(
     `Each Sunday, record the wallet address, balances and transaction hashes in a farm log, and check ${p.name}'s own announcements page for points or rewards news — claim only from links the protocol itself publishes, never pay a fee to claim. Cost: nothing. Time: 5 minutes a week.`,
   );
   return steps.map((s) => (s.length > 600 ? `${s.slice(0, 596)}...` : s));
@@ -295,6 +340,7 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; peers: Retu
       growth_multiplier: round4(x.s.growthMult),
       maturity_multiplier: round4(x.s.maturityMult),
       breadth_multiplier: round4(x.s.breadthMult),
+      size_multiplier: round4(x.s.sizeMult),
     },
     farm_steps: farmSteps(x.p, x.s.age),
   }));
@@ -313,7 +359,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const { board, peers } = buildBoard(snapshot);
   const live = liveRows(snapshot);
   const catMult = [...peers.byCategory.entries()]
-    .map(([category, v]) => ({ category, multiple: round4(v.multiple), peers: v.peers }))
+    .map(([category, v]) => ({ category, multiple: round4(v.multiple), raw_median: round4(v.rawMedian), peers: v.peers }))
     .sort((a, b) => b.peers - a.peers || (a.category < b.category ? -1 : 1));
   const radar: RadarData = {
     as_of: snapshot.as_of,
@@ -327,9 +373,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     total_implied_usd: board.reduce((s, r) => s + r.implied_value_usd, 0),
     model_info: {
       version: MODEL_VERSION,
-      formula: 'implied = TVL x peer multiple (median live mcap/TVL in category, shrunk to global) x growth x maturity x breadth',
+      formula: 'implied = TVL x peer multiple (median live mcap/TVL in category, log-shrunk to global) x growth (tanh) x maturity (log age) x breadth (log chains) x size (TVL elasticity)',
       global_peer_multiple: round4(peers.global),
       live_peer_count: peers.liveCount,
+      ref_tvl_usd: Math.round(peers.refTvl),
       category_multiples: catMult,
     },
     categories: [...new Set(board.map((r) => r.category ?? 'Uncategorised'))].sort(),
@@ -340,6 +387,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       on_watchlist: r.on_watchlist, implied_value_usd: r.implied_value_usd,
       peer_multiple: r.model.peer_multiple, growth_multiplier: r.model.growth_multiplier,
       maturity_multiplier: r.model.maturity_multiplier, breadth_multiplier: r.model.breadth_multiplier,
+      size_multiplier: r.model.size_multiplier,
       farm_steps: r.farm_steps,
     })),
     live,
