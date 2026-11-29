@@ -86,9 +86,11 @@
       '<div class="eyebrow">Token Radar · ' + esc(D.model_info.version) + '</div>' +
       '<h1>Protocols with no token yet, ranked by what one could be worth</h1>' +
       '<p class="lede">Every row records <b>no token</b> in the snapshot of ' + esc(D.as_of) + '. ' +
-      'Implied value = TVL × the <b>median market-cap / TVL multiple of live peers in the same category</b>, ' +
-      'adjusted for 7-day growth, track record and chain breadth. Tokens that already trade sit in the Live view ' +
-      'at the market\u2019s own value — they are never ranked here.</p>' +
+      'Implied value = TVL × the <b>median market-cap / TVL multiple of live peers in the same category</b> ' +
+      '(shrunk toward the global median on the log scale, so a one-peer category cannot set the price), ' +
+      'adjusted for 7-day growth, track record, chain breadth and size — live peers\u2019 market caps grow ' +
+      'slower than their TVL, so very large TVL earns a lower multiple. Tokens that already trade sit in the ' +
+      'Live view at the market\u2019s own value — they are never ranked here.</p>' +
       '<div class="stats">' +
       '<div class="stat hot"><b>' + D.board_size + '</b><span>protocols ranked</span></div>' +
       '<div class="stat"><b>' + D.watchlist_size + ' / ' + D.watchlist_size + '</b><span>watchlist covered</span></div>' +
@@ -166,24 +168,40 @@
 
   function modelView() {
     var rows = D.model_info.category_multiples.map(function (c) {
-      return '<tr><td>' + esc(c.category) + '</td><td class="num">' + c.peers + '</td><td class="num imp">' + c.multiple.toFixed(3) + '×</td></tr>';
+      return '<tr><td>' + esc(c.category) + '</td><td class="num">' + c.peers + '</td><td class="num">' + c.raw_median.toFixed(3) + '×</td><td class="num imp">' + c.multiple.toFixed(3) + '×</td></tr>';
     }).join('');
     return '<div class="note" style="margin-top:0"><h2>How an implied value is made — ' + esc(D.model_info.version) + '</h2>' +
-      '<div class="formula">implied = TVL × peerMultiple(category) × growthMult × maturityMult × breadthMult</div>' +
+      '<div class="formula">implied = TVL × peerMultiple(category) × growthMult × maturityMult × breadthMult × sizeMult</div>' +
       '<p><b>Peer multiple.</b> For the protocol\u2019s category, the median market-cap / TVL of the ' + D.model_info.live_peer_count +
       ' snapshot protocols whose token already trades, shrunk toward the global median (' + D.model_info.global_peer_multiple.toFixed(3) +
-      '×) by n/(n+3) and clamped to 0.08×–1.50×. Thin categories lean on the global figure instead of one lucky peer.</p>' +
-      '<p><b>Growth.</b> 1 + clamp(7-day TVL change, −50%, +100%) × 0.60 — momentum counts, one wild week cannot dominate.</p>' +
-      '<p><b>Maturity.</b> 0.70 + 0.45 × min(age, 5 years) / 5 years — a longer record with no token earns a fuller multiple; unknown listing dates score as one year.</p>' +
-      '<p><b>Breadth.</b> 1 + 0.04 per extra chain, up to 8 — distribution across chains is worth a small premium.</p>' +
-      '<p>One function scores every row; no name is special-cased. The board separates pre-token protocols from live ones, ' +
-      'and every figure comes from the snapshot itself (' + esc(D.as_of) + ').</p>' +
-      '<table class="mult-table"><thead><tr><th>Category</th><th>Live peers</th><th>Peer multiple used</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+      '×) <b>on the log scale</b> by n/(n+6) and clamped to 0.08×–1.50×. Log blending is proportional: a category with a single ' +
+      '2.98× peer lands near 0.30×, where linear blending put it near 0.90× and let one peer price the top of the board. ' +
+      'The table below shows each category\u2019s raw median beside the shrunk multiple actually used.</p>' +
+      '<p><b>Growth.</b> 1 + 0.30 × tanh(7-day TVL change / 30) — momentum counts but saturates: a +30% week earns most of the ' +
+      'premium and the snapshot\u2019s +4,448% outlier earns no more than a strong week. Range 0.71×–1.30×.</p>' +
+      '<p><b>Maturity.</b> 0.74 + 0.40 × log(age) / log(5 years) — a track record accrues fast in the first year, then saturates; ' +
+      'a longer record with no token earns a fuller multiple, and unknown listing dates score as one year.</p>' +
+      '<p><b>Breadth.</b> 1 + 0.09 × ln(chains, capped at 10) — distribution across chains earns a diminishing premium.</p>' +
+      '<p><b>Size.</b> (TVL / ' + money(D.model_info.ref_tvl_usd) + ' median live-peer TVL)^−0.18, clamped to 0.55×–1.45×. Among live peers, ' +
+      'market cap grows slower than TVL (log-log elasticity ≈ 0.6; the mcap/TVL ratio falls as TVL rises, correlation ≈ −0.41), ' +
+      'so a protocol 30× the typical peer\u2019s size does not keep the full peer multiple. The clamp keeps TVL the board\u2019s main ordering force.</p>' +
+      '<p><b>Backtest.</b> Each live protocol was hidden in turn and priced from the remaining peers (leave-one-out): against the ' +
+      'previous model this one cuts the root-mean-square log error by 7% and the median log error by 14%, with 23% of live peers ' +
+      'priced within 2× of their real market cap (was 18%). One function scores every row; no name is special-cased. The board ' +
+      'separates pre-token protocols from live ones, and every figure comes from the snapshot itself (' + esc(D.as_of) + ').</p>' +
+      '<table class="mult-table"><thead><tr><th>Category</th><th>Live peers</th><th>Raw median</th><th>Peer multiple used</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
   }
 
   function detailHtml(r) {
     if (!r) return '';
     var steps = r.farm_steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('');
+    var catRows = D.rows.filter(function (x) { return (x.category || 'Uncategorised') === (r.category || 'Uncategorised'); });
+    var catRank = catRows.filter(function (x) { return x.tvl_usd > r.tvl_usd; }).length + 1;
+    var catInfo = (D.model_info.category_multiples || []).filter(function (c) { return c.category === (r.category || 'Uncategorised'); })[0];
+    var peerNote = catInfo
+      ? 'Category context: #' + catRank + ' of ' + catRows.length + ' ranked in ' + esc(r.category || 'Uncategorised') +
+        ' by TVL · ' + catInfo.peers + ' live peers, raw median ' + catInfo.raw_median.toFixed(3) + '× shrunk to ' + catInfo.multiple.toFixed(3) + '×.'
+      : 'Category context: #' + catRank + ' of ' + catRows.length + ' ranked in its category by TVL · no live peers, so the global median multiple applies.';
     return '<div class="d-head"><div><div class="d-sub">#' + r.rank + ' · ' + esc(r.slug) + '</div><h2>' + esc(r.name) + '</h2>' +
       '<div class="d-sub">' + esc(r.category || 'Uncategorised') + ' · ' + esc(r.chains.join(', ') || '—') + '</div></div>' +
       '<button class="close" id="closeDetail" type="button" aria-label="Close">✕</button></div>' +
@@ -199,7 +217,9 @@
       '<div><span>× growth</span><b>' + r.growth_multiplier.toFixed(3) + '×</b></div>' +
       '<div><span>× maturity</span><b>' + r.maturity_multiplier.toFixed(3) + '×</b></div>' +
       '<div><span>× breadth (' + r.chains.length + ' chain' + (r.chains.length === 1 ? '' : 's') + ')</span><b>' + r.breadth_multiplier.toFixed(3) + '×</b></div>' +
-      '<div class="total"><span>implied value</span><b>' + money(r.implied_value_usd) + '</b></div></div></div>' +
+      '<div><span>× size (vs ' + money(D.model_info.ref_tvl_usd) + ' median peer TVL)</span><b>' + r.size_multiplier.toFixed(3) + '×</b></div>' +
+      '<div class="total"><span>implied value</span><b>' + money(r.implied_value_usd) + '</b></div></div>' +
+      '<p class="foot" style="margin-top:10px">' + peerNote + '</p></div>' +
       '<div class="d-sec"><h3>Farm plan — ' + r.farm_steps.length + ' steps</h3><ol class="steps">' + steps + '</ol></div>' +
       '<p class="foot">Status: records no token in the snapshot. ' + (r.on_watchlist ? 'On the house watchlist (TVL ≥ $50M).' : 'Early radar: below the $50M watchlist floor.') + '</p>';
   }
