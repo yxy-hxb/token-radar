@@ -9,23 +9,43 @@ sealed DefiLlama snapshot, ranks every protocol that records no token yet by an
 implied value derived only from the snapshot's own figures, gives each one a
 concrete farm plan, and renders it all as a static, offline dashboard.
 
-## The model (peer-radar-2)
+## The model (peer-radar-3)
 
 No multiple is invented. For each category, the model looks at the protocols in
 the same snapshot whose token **already trades**, and takes the median of their
-market-cap / TVL ratios as that category's peer multiple:
+market-cap / TVL ratios as that category's peer multiple. Version 3 hardens
+every factor against what the live peers themselves show:
 
 ```
-implied = TVL × peerMultiple(category) × growthMult × maturityMult × breadthMult
+implied = TVL × peerMultiple(category) × growthMult × maturityMult × breadthMult × sizeMult
 ```
 
 - **Peer multiple** — median live mcap/TVL in the category, shrunk toward the
-  snapshot-wide median by `n/(n+3)` (thin categories lean on the global figure),
-  clamped to 0.08×–1.50×.
-- **Growth** — `1 + clamp(change_7d, −50%, +100%) × 0.60`.
-- **Maturity** — `0.70 + 0.45 × min(age_days, 1825) / 1825`; a longer record with
-  no token earns a fuller multiple. Unknown listing dates score as one year.
-- **Breadth** — `1 + 0.04` per extra chain, up to 8.
+  snapshot-wide median **on the log scale** by `n/(n+6)`, clamped to
+  0.08×–1.50×. Log blending is proportional: a category whose only peer trades
+  at 2.98× lands near 0.30×, where the old linear blend put it near 0.90× and
+  let a single peer price the top of the board (the snapshot also holds a
+  400× outlier peer).
+- **Growth** — `1 + 0.30 × tanh(clamp(change_7d, −80%, +200%) / 30)`. Momentum
+  counts but saturates: a +30% week earns most of the premium, and a +4,448%
+  print earns no more.
+- **Maturity** — `0.74 + 0.40 × log1p(age_days) / log1p(1825)`; a track record
+  accrues fast in the first year, then saturates. Unknown listing dates score
+  as one year.
+- **Breadth** — `1 + 0.09 × ln(chains, capped at 10)` — a diminishing premium
+  for distribution, not a linear one.
+- **Size** — `clamp((TVL / median live-peer TVL)^−0.18, 0.55, 1.45)`. Among
+  live peers, market cap grows slower than TVL (log-log elasticity ≈ 0.6; the
+  mcap/TVL ratio falls as TVL rises, correlation ≈ −0.41), so very large TVL
+  earns a lower multiple. The clamp keeps TVL the board's main ordering force.
+
+**Backtest.** Each of the snapshot's 128 live protocols was hidden in turn and
+priced from the remaining peers (leave-one-out). Against peer-radar-2 this
+model cuts the root-mean-square log error by 7% (2.39 → 2.22) and the median
+log error by 14% (1.68 → 1.45); 23% of live peers are priced within 2× of
+their real market cap (was 18%), 38% within 3× (was 34%), at the same rank
+correlation (Spearman 0.38). The evaluation script lives outside the entry;
+the factors above are the whole model.
 
 One function scores every row; no protocol name is special-cased. Live-token
 protocols are never ranked — the dashboard's Live view shows them separately at
@@ -40,8 +60,10 @@ the market's own value, as the peer set the model is anchored on.
   versioned pool, and not a wrapped / staked / bridged product of a token that
   already trades.
 - Ranks are exactly 1..N and `implied_value_usd` is non-increasing with rank.
-- Every row carries a 6-step farm plan derived from its category, chains, TVL
-  and age, with capital, gas cost and time for each step.
+- Every row carries a 7-step farm plan derived from its category, chains, TVL,
+  age and 7-day momentum — including a risk step that reacts to the protocol's
+  own TVL print (staged entry when TVL is falling, no chasing when it spikes,
+  a hard review date otherwise) — with capital, gas cost and time for each step.
 
 ## The dashboard
 
